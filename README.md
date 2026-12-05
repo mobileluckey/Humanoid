@@ -36,6 +36,7 @@ Measured the link between the robot's real-time controller and its Linux "thinki
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | The two-brain control design, and a log of design decisions with the evidence for each |
 | **[docs/INNOVATION.md](docs/INNOVATION.md)** | The vision: an assistant that anticipates needs, with on-device, privacy-first learning |
 | **[experiments/](experiments/)** | Subsystem experiments, each with code, raw data, analysis and conclusions |
+| **[docs/build-log/](docs/build-log/)** | Dated notes from each work session: design work, decisions and next steps |
 
 ## Experiments
 
