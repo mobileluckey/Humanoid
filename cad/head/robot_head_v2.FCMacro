@@ -1,0 +1,318 @@
+# -*- coding: utf-8 -*-
+"""
+Robot Head v2 - FreeCAD macro
+Built by Hand. Bound for Space.  (Michael J. Caruana)
+
+Builds the humanoid head as three parts from the 12 Dec 2026 concept:
+  HeadFront  - face plate: eyes, ToF window, speaker grille, speaker ring
+  HeadBack   - back shell: ear mic ports, alignment lip that slides into the front
+  NeckPlate  - bottom plate: neck actuator mount + cable pass-through
+  SpeakerCap - curved back cover that closes the speaker chamber
+
+v2: the speaker now sits in a sealed, smile-shaped chamber that covers every
+grille hole, so no sound leaks into the head and no dust gets in.  The chamber
+follows the curve of the face and is closed by SpeakerCap (4x M2 screws).
+
+The two halves join with radial M3 screws into heat-set inserts in the lip,
+and both halves screw to the neck plate, so the head opens without tools
+other than a hex key.
+
+Written for FreeCAD 0.20.  Run it: Macro > Macros... > select > Execute.
+All sizes are in mm and are set in the PARAMETERS block below.
+Front of the face points toward -Y (FreeCAD's "Front" view looks at it).
+"""
+
+import math
+import FreeCAD as App
+import Part
+
+V = App.Vector
+
+# ---------------------------------------------------------------- PARAMETERS
+HEAD_W = 200.0      # width, ear to ear (X)
+HEAD_D = 210.0      # depth, face to back of head (Y)
+HEAD_H = 240.0      # height, chin to crown (Z)
+WALL = 3.0          # shell wall thickness
+
+SEAM_Y = -15.0      # front/back split plane (just in front of the ears)
+LIP_W = 10.0        # how far the back half's lip reaches into the front half
+LIP_T = 5.0         # lip thickness (needs room for an M3 heat-set insert)
+
+BOTTOM_CUT = 25.0   # open bottom: cut this far above the chin
+PLATE_T = 8.0       # neck plate thickness
+PLATE_CLEAR = 0.3   # gap between neck plate and shell
+
+# Eyes: Arducam / Pi Camera V2 boards (25 x 24 mm)
+EYE_DX = 35.0       # half the eye spacing -> 70 mm baseline
+EYE_Z = 15.0        # eye height above head centre
+LENS_D = 12.0       # lens hole
+CAM_PAD = 30.0      # square mounting pad behind each eye
+CAM_PAD_T = 5.0     # pad thickness behind the inner wall
+CAM_HOLE_DX = 21.0  # M2 hole spacing, across   (measure your board!)
+CAM_HOLE_DZ = 12.5  # M2 hole spacing, up/down  (measure your board!)
+CAM_HOLE_ZOFF = -2.5  # hole pattern centre relative to the lens (Pi Cam V2 ~ -2.5)
+M2_PILOT = 1.8
+
+# Forehead time-of-flight sensor window (e.g. VL53L1X)
+TOF_Z = 58.0
+TOF_W, TOF_H = 14.0, 8.0
+
+# Speaker grille (smile) + 3 W speaker ring
+SMILE_HALF = 45.0   # half the smile width
+SMILE_END_Z = -40.0  # height of the smile ends
+SMILE_DIP = 14.0    # how much lower the middle is
+GRILLE_HOLE = 3.0
+GRILLE_STEP = 9.0
+SPK_D = 40.0        # speaker diameter (measure yours)
+SPK_Z = -50.0
+SPK_RING_T = 3.0
+SPK_RING_L = 10.0
+
+# Sealed speaker chamber behind the grille (v2)
+CH_HW = 49.0        # inside half-width (covers the smile ends at +/-45)
+CH_TOP = -25.0      # inside top edge (clears the speaker ring)
+CH_BOT = -75.0      # inside bottom edge
+CH_R = 6.0          # inside corner radius
+CH_WALL = 4.0       # chamber wall and cap thickness (rim takes M2 screws)
+CH_DEPTH = 22.0     # chamber depth behind the inner face wall
+CAP_SCREW_X = 30.0  # cap screws at x = +/-30 on the top and bottom rims
+M2_CLEAR = 2.4
+M2_TAP = 1.6        # pilot for M2 self-tapping screws
+SPK_WIRE = 4.0      # speaker wire hole in the cap (seal with hot glue)
+SPK_WIRE_X = 35.0
+
+# Ear mic ports
+MIC_HOLE = 2.0
+MIC_Z = (-8.0, 0.0, 8.0)
+MIC_Y = 0.0
+
+# Fasteners
+M3_CLEAR = 3.4
+M3_INSERT = 4.0     # hole for M3 heat-set insert (check your insert's spec)
+INSERT_DEPTH = 5.0
+SEAM_SCREW_ANGLES = (0, 60, 120, 180, -35, -145)   # degrees around the seam
+PLATE_SCREW_ANGLES = (45, 135, 225, 315)           # degrees around the bottom
+
+# Neck actuator mount on the plate (placeholder: match your neck actuator)
+NECK_BOLT_SQUARE = 50.0
+CABLE_HOLE = 30.0
+# ---------------------------------------------------------------------------
+
+A, B, C = HEAD_W / 2, HEAD_D / 2, HEAD_H / 2
+BIG = 1000.0
+
+
+def ellipsoid(a, b, c):
+    s = Part.makeSphere(1.0)
+    m = App.Matrix()
+    m.scale(a, b, c)
+    return s.transformGeometry(m)
+
+
+def face_y(x, z, a=A, b=B, c=C):
+    """Y of the front surface (negative) at a given x, z."""
+    k = 1.0 - (x / a) ** 2 - (z / c) ** 2
+    return -b * math.sqrt(max(k, 0.0))
+
+
+def slab_y(y0, y1):
+    return Part.makeBox(BIG, y1 - y0, BIG, V(-BIG / 2, y0, -BIG / 2))
+
+
+def slab_z(z0, z1):
+    return Part.makeBox(BIG, BIG, z1 - z0, V(-BIG / 2, -BIG / 2, z0))
+
+
+def cyl_y(x, z, d, y0, y1):
+    """Cylinder along +Y from y0 to y1."""
+    return Part.makeCylinder(d / 2, y1 - y0, V(x, y0, z), V(0, 1, 0))
+
+
+def shrunk(d):
+    """Ellipsoid d mm inside the outer surface."""
+    return ellipsoid(A - d, B - d, C - d)
+
+
+def rrect_y(hw, z0, z1, r):
+    """Rounded rectangle in X-Z, extruded along Y over the front half only."""
+    cz, hh = (z0 + z1) / 2, (z1 - z0) / 2
+    y0, L = -BIG / 2, BIG / 2 + SEAM_Y
+    parts = [Part.makeBox(2 * hw, L, 2 * (hh - r), V(-hw, y0, cz - hh + r)),
+             Part.makeBox(2 * (hw - r), L, 2 * hh, V(-hw + r, y0, cz - hh))]
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            parts.append(Part.makeCylinder(r, L, V(sx * (hw - r), y0, cz + sz * (hh - r)),
+                                           V(0, 1, 0)))
+    return fuse_all(parts)
+
+
+def shrunk_y(x, z, d):
+    """Y (negative) of the surface d mm inside the face at x, z."""
+    return face_y(x, z, A - d, B - d, C - d)
+
+
+def fuse_all(shapes):
+    out = shapes[0]
+    if len(shapes) > 1:
+        out = out.multiFuse(shapes[1:])
+    return out.removeSplitter()
+
+
+def radial_holes(points):
+    """points: list of (outer_point, unit_normal). Clearance hole through the
+    wall plus an insert hole continuing inward."""
+    tools = []
+    for p, n in points:
+        start = p + n * 3.0
+        tools.append(Part.makeCylinder(M3_CLEAR / 2, WALL + 3.5, start, n * -1))
+        p_in = p - n * WALL
+        tools.append(Part.makeCylinder(M3_INSERT / 2, INSERT_DEPTH + 0.5, p_in + n * 0.2, n * -1))
+    return tools
+
+
+# ------------------------------------------------------------------ shell
+outer = ellipsoid(A, B, C)
+inner = ellipsoid(A - WALL, B - WALL, C - WALL)
+z_bottom = -C + BOTTOM_CUT
+
+shell = outer.cut(inner)
+shell = shell.cut(slab_z(-BIG, z_bottom))
+
+# Camera pads, speaker ring (fused to the shell, clipped to the outer surface)
+adds = []
+for sx in (-1, 1):
+    x = sx * EYE_DX
+    y0 = face_y(x, EYE_Z) - 2.0
+    pad = Part.makeBox(CAM_PAD, WALL + CAM_PAD_T + 20, CAM_PAD,
+                       V(x - CAM_PAD / 2, y0, EYE_Z - CAM_PAD / 2))
+    pad = pad.common(outer).cut(
+        ellipsoid(A - WALL - CAM_PAD_T, B - WALL - CAM_PAD_T, C - WALL - CAM_PAD_T))
+    adds.append(pad)
+
+ys = face_y(0, SPK_Z)
+ring = Part.makeCylinder(SPK_D / 2 + SPK_RING_T, WALL + SPK_RING_L + 15,
+                         V(0, ys - 2, SPK_Z), V(0, 1, 0))
+ring = ring.cut(Part.makeCylinder(SPK_D / 2, BIG, V(0, ys - 50, SPK_Z), V(0, 1, 0)))
+ring = ring.common(outer).cut(
+    ellipsoid(A - WALL - SPK_RING_L, B - WALL - SPK_RING_L, C - WALL - SPK_RING_L))
+adds.append(ring)
+
+# Sealed speaker chamber: walls follow the face, curved cap closes the back
+d1, d2 = WALL + CH_DEPTH, WALL + CH_DEPTH + CH_WALL
+r_out = rrect_y(CH_HW + CH_WALL, CH_BOT - CH_WALL, CH_TOP + CH_WALL, CH_R + CH_WALL)
+r_in = rrect_y(CH_HW, CH_BOT, CH_TOP, CH_R)
+cavity = r_in.common(shrunk(WALL / 2)).cut(shrunk(d1))
+cap = r_out.common(shrunk(d1)).cut(shrunk(d2))
+walls = r_out.common(shrunk(WALL / 2)).cut(shrunk(d1)).cut(cavity)
+adds.append(walls)
+cap_screws = [(sx * CAP_SCREW_X, z) for sx in (-1, 1)
+              for z in (CH_TOP + CH_WALL / 2, CH_BOT - CH_WALL / 2)]
+
+# Lip on the back half that slides inside the front half
+lip = inner.cut(ellipsoid(A - WALL - LIP_T, B - WALL - LIP_T, C - WALL - LIP_T))
+lip = lip.common(slab_y(SEAM_Y - LIP_W, SEAM_Y)).cut(slab_z(-BIG, z_bottom + PLATE_T + 1))
+
+shell = shell.fuse(adds)
+
+# Holes through the face and ears
+cuts = []
+for sx in (-1, 1):
+    x = sx * EYE_DX
+    cuts.append(cyl_y(x, EYE_Z, LENS_D, -B - 10, face_y(x, EYE_Z) + WALL + CAM_PAD_T + 5))
+    for hx in (-CAM_HOLE_DX / 2, CAM_HOLE_DX / 2):
+        for hz in (-CAM_HOLE_DZ / 2, CAM_HOLE_DZ / 2):
+            px, pz = x + hx, EYE_Z + CAM_HOLE_ZOFF + hz
+            back = face_y(px, pz) + WALL + CAM_PAD_T + 5
+            cuts.append(cyl_y(px, pz, M2_PILOT, face_y(px, pz) + WALL + 0.8, back))
+
+ty = face_y(0, TOF_Z)
+cuts.append(Part.makeBox(TOF_W, 40, TOF_H, V(-TOF_W / 2, ty - 15, TOF_Z - TOF_H / 2)))
+
+n_holes = int(2 * SMILE_HALF // GRILLE_STEP) + 1
+for row, dz in ((0, 0.0), (1, -GRILLE_STEP * 0.8)):
+    off = 0.0 if row == 0 else GRILLE_STEP / 2
+    count = n_holes if row == 0 else n_holes - 1
+    for i in range(count):
+        x = -SMILE_HALF + off + i * GRILLE_STEP
+        z = SMILE_END_Z - SMILE_DIP * (1 - (x / SMILE_HALF) ** 2) + dz
+        cuts.append(cyl_y(x, z, GRILLE_HOLE, -B - 10, face_y(x, z) + WALL + 2))
+
+for x, z in cap_screws:
+    y = shrunk_y(x, z, d1)
+    cuts.append(cyl_y(x, z, M2_TAP, y - 8.0, y + 0.5))
+
+for sx in (-1, 1):
+    for z in MIC_Z:
+        cuts.append(Part.makeCylinder(MIC_HOLE / 2, 20, V(sx * (A + 10), MIC_Y, z), V(-sx, 0, 0)))
+
+# Seam screws: radial, through the front wall into the lip
+yl = SEAM_Y - LIP_W / 2
+ka = math.sqrt(1 - (yl / B) ** 2)
+a_s, c_s = A * ka, C * ka
+pts = []
+for deg in SEAM_SCREW_ANGLES:
+    t = math.radians(deg)
+    x, z = a_s * math.cos(t), c_s * math.sin(t)
+    n = V(x / a_s ** 2, 0, z / c_s ** 2)
+    n.normalize()
+    pts.append((V(x, yl, z), n))
+seam_tools = radial_holes(pts)
+
+# Plate screws: radial, through both halves into the neck plate edge
+zp = z_bottom + PLATE_T / 2
+kz = math.sqrt(1 - (zp / C) ** 2)
+a_p, b_p = A * kz, B * kz
+ppts = []
+for deg in PLATE_SCREW_ANGLES:
+    t = math.radians(deg)
+    x, y = a_p * math.cos(t), b_p * math.sin(t)
+    n = V(x / a_p ** 2, y / b_p ** 2, 0)
+    n.normalize()
+    ppts.append((V(x, y, zp), n))
+plate_tools = radial_holes(ppts)
+
+shell = shell.cut(fuse_all(cuts + seam_tools + plate_tools))
+lip = lip.cut(fuse_all(seam_tools))
+
+# ------------------------------------------------------------------ split
+front = shell.common(slab_y(-BIG, SEAM_Y)).removeSplitter()
+back = shell.common(slab_y(SEAM_Y, BIG)).fuse(lip).removeSplitter()
+
+# ------------------------------------------------------------------ neck plate
+pin = ellipsoid(A - WALL - PLATE_CLEAR, B - WALL - PLATE_CLEAR, C - WALL - PLATE_CLEAR)
+plate = pin.common(slab_z(z_bottom, z_bottom + PLATE_T))
+plate_cuts = [Part.makeCylinder(CABLE_HOLE / 2, BIG, V(0, 0, -BIG / 2))]
+h = NECK_BOLT_SQUARE / 2
+for x in (-h, h):
+    for y in (-h, h):
+        plate_cuts.append(Part.makeCylinder(M3_CLEAR / 2, BIG, V(x, y, -BIG / 2)))
+plate = plate.cut(fuse_all(plate_cuts + plate_tools)).removeSplitter()
+
+# ------------------------------------------------------------------ speaker cap
+cap_cuts = [cyl_y(x, z, M2_CLEAR, shrunk_y(x, z, d1) - 1, shrunk_y(x, z, d2) + 5)
+            for x, z in cap_screws]
+zc = (CH_TOP + CH_BOT) / 2
+cap_cuts.append(cyl_y(SPK_WIRE_X, zc, SPK_WIRE, shrunk_y(SPK_WIRE_X, zc, d1) - 1,
+                      shrunk_y(SPK_WIRE_X, zc, d2) + 5))
+cap = cap.cut(fuse_all(cap_cuts)).removeSplitter()
+
+# ------------------------------------------------------------------ document
+doc = App.newDocument("RobotHead_v2")
+for name, shp, color in (("HeadFront", front, (0.88, 0.90, 0.92)),
+                         ("HeadBack", back, (0.70, 0.74, 0.78)),
+                         ("NeckPlate", plate, (0.36, 0.78, 0.88)),
+                         ("SpeakerCap", cap, (0.95, 0.60, 0.29))):
+    obj = doc.addObject("Part::Feature", name)
+    obj.Shape = shp
+    if App.GuiUp:
+        obj.ViewObject.ShapeColor = color
+doc.recompute()
+
+for o in doc.Objects:
+    App.Console.PrintMessage("%s: valid=%s  volume=%.0f mm^3\n"
+                             % (o.Name, o.Shape.isValid(), o.Shape.Volume))
+
+if App.GuiUp:
+    import FreeCADGui as Gui
+    Gui.activeDocument().activeView().viewIsometric()
+    Gui.SendMsgToActiveView("ViewFit")
